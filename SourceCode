@@ -1,0 +1,210 @@
+#include <Wire.h>
+#include "MAX30105.h"   // Library SparkFun mendukung MAX30102
+#include "heartRate.h"  // Algoritma pembacaan detak jantung
+
+// =======================================================
+// VARIABEL SENSOR MAX30102 (DETAK JANTUNG)
+// =======================================================
+MAX30105 particleSensor;
+const byte RATE_SIZE = 4; // Jumlah rata-rata pembacaan BPM
+byte rates[RATE_SIZE];    // Array untuk menyimpan riwayat BPM
+byte rateSpot = 0;
+long lastBeat = 0;        // Waktu terjadinya detak terakhir
+float beatsPerMinute;
+int beatAvg;
+
+// Ambang batas detak jantung (Sesuaikan dengan kebutuhan klinis)
+const int upperBPMThreshold = 120; 
+const int lowerBPMThreshold = 50;
+
+// =======================================================
+// VARIABEL SENSOR MPU6050 (DETEKSI JATUH)
+// =======================================================
+const int MPU = 0x68; // Alamat I2C MPU6050
+float accelX, accelY, accelZ;
+float gForce;
+
+// Parameter Jatuh Bebas dan Benturan
+const float freefallThreshold = 0.5; // Ambang jatuh bebas (G < 0.5)
+const float impactThreshold = 2.0;   // Ambang benturan (G > 2.0)
+
+// =======================================================
+// DEFINISI PIN
+// =======================================================
+const int buttonPin = 2; // Push button (menggunakan internal pull-up)
+const int piezoPin = 8;  // Piezo Buzzer
+
+// Variabel Waktu untuk Serial Monitor (Non-blocking)
+unsigned long previousMillis = 0;
+const long interval = 1000; // Tampilkan log serial setiap 1 detik
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("Inisialisasi Sistem Monitoring...");
+
+  // 1. Inisialisasi Pin Input/Output
+  pinMode(buttonPin, INPUT_PULLUP); // Aktifkan resistor pull-up internal
+  pinMode(piezoPin, OUTPUT);
+
+  // 2. Inisialisasi MPU6050
+  Wire.begin();
+  Wire.beginTransmission(MPU);
+  Wire.write(0x6B); // Power Management
+  Wire.write(0);    // Membangunkan sensor
+  Wire.endTransmission(true);
+
+  // 3. Inisialisasi MAX30102
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) { 
+    Serial.println("MAX30102 tidak terdeteksi. Periksa koneksi I2C!");
+    while (1); 
+  }
+  
+  // Setup konfigurasi MAX30102
+  particleSensor.setup(); 
+  particleSensor.setPulseAmplitudeRed(0x0A); // Nyalakan LED Merah
+  particleSensor.setPulseAmplitudeGreen(0);  // Matikan LED Hijau
+  
+  Serial.println("Sistem Siap. Memulai Pemantauan...");
+}
+
+void loop() {
+  // Sistem menjalankan 3 fungsi pemantauan secara paralel
+  checkEmergencyButton();
+  checkHeartRate();
+  checkFallDetection();
+  
+  // Menampilkan status ke Serial Monitor secara berkala
+  printStatus();
+}
+
+// =======================================================
+// FUNGSI PEMANTAUAN
+// =======================================================
+
+// 1. Cek Tombol Darurat (Push Button)
+void checkEmergencyButton() {
+  // LOW berarti tombol ditekan (karena pakai INPUT_PULLUP)
+  if (digitalRead(buttonPin) == LOW) {
+    triggerAlert("ALARM: Tombol Darurat Ditekan pengguna!");
+  }
+}
+
+// 2. Cek Detak Jantung (MAX30102)
+void checkHeartRate() {
+  long irValue = particleSensor.getIR(); // Membaca nilai Infra Merah
+
+  // --- LOGIKA MENGHITUNG DETAK (PERSIS DARI KODE ASLI) ---
+  if (checkForBeat(irValue) == true) { // Jika detak terdeteksi
+    long delta = millis() - lastBeat;
+    lastBeat = millis();
+
+    beatsPerMinute = 60 / (delta / 1000.0); // Menghitung BPM
+
+    if (beatsPerMinute < 255 && beatsPerMinute > 20) {
+      rates[rateSpot++] = (byte)beatsPerMinute; // Simpan ke array
+      rateSpot %= RATE_SIZE; // Reset index jika array penuh
+
+      // Ambil rata-rata BPM
+      beatAvg = 0;
+      for (byte x = 0 ; x < RATE_SIZE ; x++)
+        beatAvg += rates[x];
+      beatAvg /= RATE_SIZE;
+    }
+  }
+
+  // --- LOGIKA ALARM (DENGAN PENGAMAN) ---
+  // Syarat 1: Jari menempel (IR > 50000)
+  // Syarat 2: Array 'rates' sudah penuh (mencegah rata-rata palsu di awal)
+  if (irValue > 50000 && rates[RATE_SIZE - 1] != 0) {
+    if (beatAvg > upperBPMThreshold || beatAvg < lowerBPMThreshold) {
+      triggerAlert("ALARM: Detak Jantung Abnormal Terdeteksi!");
+      
+      // Kosongkan array setelah alarm agar tidak looping bunyi terus
+      beatAvg = 0; 
+      rateSpot = 0;
+      for(byte i=0; i<RATE_SIZE; i++) rates[i] = 0;
+    }
+  }
+}
+
+// 3. Cek Indikasi Terjatuh (MPU6050)
+void checkFallDetection() {
+  readMPU6050Accel();
+  
+  // Hitung total vektor G-Force
+  gForce = sqrt(sq(accelX) + sq(accelY) + sq(accelZ));
+
+  // Jika terdeteksi kondisi jatuh bebas (kehilangan gravitasi sesaat)
+  if (gForce < freefallThreshold) {
+    delay(150); // Jeda singkat menunggu kemungkinan benturan ke lantai
+    
+    // Baca ulang akselerometer saat benturan
+    readMPU6050Accel();
+    float impactG = sqrt(sq(accelX) + sq(accelY) + sq(accelZ));
+    
+    // Jika setelah jatuh bebas terjadi lonjakan G-Force (benturan)
+    if (impactG > impactThreshold) {
+      triggerAlert("ALARM: Pengguna Terjatuh (Fall Detected)!");
+    }
+  }
+}
+
+// =======================================================
+// FUNGSI BANTUAN
+// =======================================================
+
+// Fungsi membaca Akselerometer dari MPU6050
+void readMPU6050Accel() {
+  Wire.beginTransmission(MPU);
+  Wire.write(0x3B); // Mulai membaca dari register ACCEL_XOUT_H
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU, 6, true); 
+
+  // Konversi data mentah menjadi satuan G (dibagi 16384.0 untuk sensitivitas +/- 2g)
+  accelX = (Wire.read() << 8 | Wire.read()) / 16384.0;
+  accelY = (Wire.read() << 8 | Wire.read()) / 16384.0;
+  accelZ = (Wire.read() << 8 | Wire.read()) / 16384.0;
+}
+
+// Fungsi untuk membunyikan Piezo Buzzer
+void triggerAlert(String reason) {
+  Serial.println("\n=====================================");
+  Serial.println(reason);
+  Serial.println("Membunyikan Piezo Buzzer...");
+  Serial.println("=====================================\n");
+  
+  // Bunyikan piezo dengan pola sirine/alarm
+  for(int i = 0; i < 3; i++) {
+    tone(piezoPin, 1500); // Nada tinggi
+    delay(300);
+    tone(piezoPin, 1000); // Nada rendah
+    delay(300);
+  }
+  noTone(piezoPin); // Matikan piezo setelah alarm selesai
+}
+
+// Fungsi untuk mencetak status ke Serial Monitor (Non-blocking)
+void printStatus() {
+  unsigned long currentMillis = millis();
+  if (currentMillis - previousMillis >= interval) {
+    previousMillis = currentMillis;
+
+    Serial.print("Status -> ");
+    
+    // Cek detak jantung
+    long irValue = particleSensor.getIR();
+    
+    if (irValue < 50000) {
+      Serial.print("Sensor HR: Tidak terdeteksi! | BPM=0 | AvgBPM=0");
+    } else {
+      Serial.print("BPM=");
+      Serial.print(beatsPerMinute);
+      Serial.print(" | AvgBPM=");
+      Serial.print(beatAvg);
+    }
+    
+    // Cek G-Force
+    Serial.print(" || MPU6050 G-Force: ");
+    Serial.println(gForce);
+  }
+}
